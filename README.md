@@ -116,6 +116,74 @@ helm upgrade <release> safesoftware/fmeflow ...
 
 Fresh installs are unaffected.
 
+### In-place upgrades
+
+The chart supports in-place `helm upgrade` between minor versions of FME Flow. The database and data volume are kept, so the deployment keeps its configuration, repositories and history.
+
+Supported:
+
+* `2026.4.0` to `2026.4.1`
+* `2026.4.1` to `2026.4.2.1`
+
+Not supported:
+
+* `2026.4.1` to `2027.1.0`
+
+Set `fmeflow.image.tag` to the new build and run `helm upgrade` with a `--timeout`:
+
+```
+helm upgrade <release> safesoftware/fmeflow --set fmeflow.image.tag=<new build> --timeout 35m ...
+```
+
+Helm's default timeout is 5 minutes, which is less than the engines alone can take to finish their jobs. If it expires part way through, the upgrade fails and leaves the engines, or all of FME Flow, scaled to zero. Set it a few minutes above `deployment.upgrade.timeoutSeconds` (30 minutes by default).
+
+With Helm older than 3.19, also pass `--atomic` (see [Upgrade with `--atomic`](#upgrade-with---atomic)). Without it, a timeout while the engines are still finishing their jobs fails the upgrade, but Core is scaled to zero shortly afterwards anyway.
+
+The chart does not check that the two versions are a supported pair, so confirm that yourself before starting.
+
+FME Flow does not support running different versions of its components at the same time, and Kubernetes does exactly that by default: StatefulSets replace one pod at a time, and Deployments start new pods alongside old ones. So on a version change the chart takes the whole deployment down before bringing any of it back. A `pre-upgrade` hook scales every engine deployment to zero and waits for the engines to finish their current jobs, which can take up to `fmeflow.engines.terminationGracePeriodSeconds` (300s by default). It then scales the Core, Queue and Websocket StatefulSets to zero and waits for those pods to go. Helm applies the new manifests and restores the replica counts, and every component starts on the new build together. **Expect an outage for the duration.**
+
+If an autoscaler such as KEDA manages an engine deployment, pause it before upgrading (for KEDA, annotate the `ScaledObject` with `autoscaling.keda.sh/paused: "true"`) and unpause it afterwards. Otherwise it scales the engines back up while they drain, and the upgrade stops, normally before Core is touched.
+
+The database keeps running throughout. It is versioned by `postgresql.image.tag` rather than by FME Flow, and its data is left in place.
+
+Chart-only upgrades are unaffected. The hook compares the target image tag against the `safe.k8s.fmeflow.build` label on the running pods, and does nothing when they already match.
+
+#### Multiple Cores
+
+With `deployment.numCores` above 1, the Core and Queue StatefulSets also use `updateStrategy: OnDelete` with a `post-upgrade` hook that replaces any out-of-date pods in a single request. This covers chart-only changes, where Kubernetes would otherwise roll the pods one at a time and briefly run two versions. The hook waits for the replacements to become ready, so `helm upgrade --wait` still blocks until the deployment is back up. At the default single Core there is nothing to overlap, and none of this applies.
+
+Engine deployments use `strategy: Recreate` for the same reason, at any Core count. Every engine stops before a replacement starts, so any change to the engine pod template costs a full engine outage rather than a rolling one, including a chart-only edit. Engines finish their in-flight job first, so this can take up to `fmeflow.engines.terminationGracePeriodSeconds` (300s by default).
+
+To opt out of any of this, set `deployment.upgrade.drainOnVersionChange=false`, `deployment.upgrade.batched=false`, or `deployment.upgrade.engineStrategy=RollingUpdate`.
+
+#### Upgrade with `--atomic`
+
+Because a version upgrade takes the whole deployment down and back up, an upgrade that fails part way through leaves it down. Use `--atomic`:
+
+```
+helm upgrade <release> safesoftware/fmeflow --atomic --timeout 35m ...
+```
+
+Helm then rolls the release back automatically if anything fails. Hitting the timeout also triggers a rollback, so keep it well above the time a normal upgrade takes.
+
+#### Recovering from a failed upgrade
+
+If you did not use `--atomic`, roll the release back yourself. Find the last revision that was working before the upgrade began, and roll back to it by number:
+
+```
+helm history <release>
+helm rollback <release> <revision>
+```
+
+Always give the revision. Without one, Helm rolls back to the previous revision, which is the failed upgrade if you have already retried it once.
+
+Rolling back is safe at any point in an upgrade. A minor upgrade does not change the database schema and leaves the data in place, so there is nothing to unwind.
+
+Do not assume a failed upgrade left the old version running. Helm applies resources one at a time and does not roll back on its own, so whatever it applied before the failure is on the new build, while the resource that failed stays at zero replicas. If that resource is the Core, FME Flow serves nothing until you act. If the upgrade failed before Helm applied anything, `kubectl logs job/fmeflow-version-drain` shows what the drain had already scaled down.
+
+Rolling forward works too: fix the cause and re-run `helm upgrade`.
+
 ## Configuration
 
 The following table lists the configurable parameters of the FME Flow helm chart and their default values.
@@ -150,6 +218,16 @@ The following table lists the configurable parameters of the FME Flow helm chart
 | `deployment.certManager.issuerName` | Cert Manager issuer name, see [documentation](http://docs.safe.com/fme/2021.0/html/FME_Server_Documentation/AdminGuide/Kubernetes/Kubernetes-Deploying-with-Custom-Certificate.htm) for more details | `Nil` |
 | `deployment.certManager.issuerType` | Can be `cluster` or `namespace`, ignored if no issuerName is provided. See [documentation](http://docs.safe.com/fme/2021.0/html/FME_Server_Documentation/AdminGuide/Kubernetes/Kubernetes-Deploying-with-Custom-Certificate.htm) for more details | `cluster` |
 | `deployment.numCores` | Number of cores to launch. Multi-core only works in a multi-host cluster with ReadWriteMany storage | `1` |
+| `deployment.upgrade.batched` | Replace all Core and Queue pods together on `helm upgrade` instead of letting Kubernetes roll them one at a time. FME Flow does not support Cores of different versions running simultaneously. Has no effect when `deployment.numCores` is `1`. See [In-place upgrades](#in-place-upgrades) | `true` |
+| `deployment.upgrade.timeoutSeconds` | How long the upgrade hook waits for the replaced pods to become ready before failing the release | `1800` |
+| `deployment.upgrade.image.registry` | Registry for the upgrade hook image | `docker.io` |
+| `deployment.upgrade.image.repository` | Repository for the upgrade hook image. Needs only a shell and `curl` | `curlimages/curl` |
+| `deployment.upgrade.image.tag` | Tag for the upgrade hook image | `8.20.0` |
+| `deployment.upgrade.image.pullPolicy` | Pull policy for the upgrade hook image | `IfNotPresent` |
+| `deployment.upgrade.resources` | Resource requests for the upgrade hook job | `32Mi` / `50m` |
+| `deployment.upgrade.engineStrategy` | Deployment strategy for the engine deployments. `Recreate` takes every engine down before starting any replacement, so two engine builds never run at once. `RollingUpdate` is Kubernetes' default and keeps some engines serving but briefly mixes builds. Note `Recreate` means any change to the engine pod template costs a full engine outage, including chart-only edits | `Recreate` |
+| `deployment.upgrade.jobTtlSecondsAfterFinished` | Seconds after an upgrade hook job finishes before Kubernetes deletes it and its pod. Helm does not remove hook resources on `helm uninstall`, so without this the completed jobs stay in the namespace. Set to `null` to keep them indefinitely; `0` deletes immediately and loses the log | `86400` |
+| `deployment.upgrade.drainOnVersionChange` | Scale every engine group, then Core, Queue and Websocket, to zero before applying a version change, so no component ever runs against another component on a different build. Only triggers on a real image-tag change; chart-only upgrades are unaffected. See [In-place upgrades](#in-place-upgrades) | `true` |
 | `deployment.startAsRoot` | Starts core container as root and grants the fmeflow user access to the file system. | `false` |
 | `deployment.useHostnameIngress` | Configures the ingress to route traffic to FME Flow only if the request host matches `deployment.hostname`. When using official NGINX Ingress Controller, setting this to `false` is unsupported. | `true` |
 | `deployment.ingress.useNginxMergeable` | Enables NGINX mergeable ingress resources (master/minion) when `deployment.useHostnameIngress=true`. Set this to `false` to disable mergeable mode or when using an ingress controller other than official NGINX. | `true` |
