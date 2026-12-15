@@ -1,0 +1,431 @@
+{{- if .Values.deployment.upgrade.drainOnVersionChange }}
+{{- /*
+  Takes every FME Flow component down before a version change, so no component ever runs
+  against another component on a different build.
+
+  Engines go first, and Core, Queue and Websocket only once every engine is gone. An engine
+  that is busy when it is told to stop finishes its job within its grace period and reports
+  the result to Core. With Core stopped at the same time, the result was lost and the job
+  reran from scratch after the upgrade -- twice over for a workspace that is not safe to run
+  twice.
+
+  This is a pre-upgrade hook because that is the only phase that runs BEFORE helm applies the
+  new manifests. The post-upgrade hook (batched-upgrade-hook.yaml) cannot cover this on its
+  own: engines are Deployments, so Kubernetes starts replacing them the moment the new pod
+  template lands, which is long before a post-upgrade hook gets to run. Emptying the workloads
+  first is what removes that window.
+
+  The job does not need to remember replica counts. Helm's apply restores them from the chart
+  immediately afterwards, which is also what brings everything back up on the new build.
+
+  It only acts on a genuine version change. A pre-upgrade hook cannot see the incoming
+  manifests, but it does not need to -- it is rendered FROM them, so it knows the target build
+  and can compare that against the build label on the running pods. Chart-only changes are
+  left alone and keep their ordinary rolling behaviour.
+*/}}
+{{- $tag := include "fmeflow.image.tag" . | trim -}}
+{{- $engineWorkloads := list -}}
+{{- $groups := list -}}
+{{- range .Values.fmeflow.engines.groups -}}
+{{- $engineWorkloads = append $engineWorkloads (printf "deployments/engine-%s" .name) -}}
+{{- $groups = append $groups (printf "%s=%s" .name (include "fmeflow.engine.tag" (dict "ctx" $ "group" .))) -}}
+{{- end -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: "fmeflow-version-drain"
+  labels:
+    {{- include "fmeflow.common.labels" . | indent 4 }}
+  annotations:
+    # These MUST be hooks, not plain chart resources. Plain resources are applied during the
+    # apply phase, which happens after pre-upgrade hooks have already run -- the job would
+    # then reference a ServiceAccount that does not exist yet, pod admission would fail, and
+    # the job would hang with zero pods until the release timed out.
+    # Negative weight orders them ahead of the job (weight 10).
+    #
+    # hook-succeeded is what stops these outliving the release. Helm does not delete hook
+    # resources on `helm uninstall` -- only resources in the release manifest -- so a hook
+    # ServiceAccount/Role/RoleBinding left behind would keep granting scale and list rights
+    # in the namespace after the chart was removed. On success Helm applies the policy only
+    # once the whole hook phase has finished, so the job (weight 10) keeps its token
+    # throughout.
+    #
+    # On failure it does NOT keep them, from Helm 3.19.0. When a hook fails -- including the
+    # job hitting --timeout -- Helm deletes every earlier hook in the phase that carries
+    # hook-succeeded, and these count as succeeded the moment they exist. Helm does not stop
+    # the job, so it carries on with no API access. That is accepted: once Helm has given up,
+    # the apply will never run and nothing the job could still do would help. What matters is
+    # that the job then reports the state truthfully (see api_lost below), rather than
+    # dropping hook-succeeded and leaving scale rights in the namespace after uninstall.
+    #
+    # Before 3.19.0 Helm keeps these on failure, so a job orphaned by a timeout in the engine
+    # phase goes on to scale Core down after Helm has reported the failure, with no apply to
+    # follow. The job cannot see Helm's timeout to stop itself; the README tells users of
+    # those versions to pass --atomic, whose rollback replaces the job.
+    "helm.sh/hook": pre-upgrade,pre-rollback
+    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: "fmeflow-version-drain"
+  labels:
+    {{- include "fmeflow.common.labels" . | indent 4 }}
+  annotations:
+    # Hook, not a plain resource, and weighted ahead of the job -- see the ServiceAccount.
+    "helm.sh/hook": pre-upgrade,pre-rollback
+    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+rules:
+  # Scale the version-bearing workloads to zero, and check that nothing scales the engines
+  # back up while they drain. The /scale subresource is the narrowest permission that does
+  # this -- it cannot alter images, or anything else in the pod spec.
+  - apiGroups: ["apps"]
+    resources: ["statefulsets/scale", "deployments/scale"]
+    verbs: ["get", "patch"]
+  # Decide whether this is a version change at all, and watch the drain complete.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: "fmeflow-version-drain"
+  labels:
+    {{- include "fmeflow.common.labels" . | indent 4 }}
+  annotations:
+    # Hook, not a plain resource, and weighted ahead of the job -- see the ServiceAccount.
+    "helm.sh/hook": pre-upgrade,pre-rollback
+    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+subjects:
+  - kind: ServiceAccount
+    name: "fmeflow-version-drain"
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: Role
+  name: "fmeflow-version-drain"
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: "fmeflow-version-drain"
+  labels:
+    {{- include "fmeflow.common.labels" . | indent 4 }}
+  annotations:
+    # pre-rollback matters as much as pre-upgrade: rolling back is also a version change, and
+    # would otherwise mix builds in exactly the same way.
+    "helm.sh/hook": pre-upgrade,pre-rollback
+    # Runs after the RBAC above, which is hook-weighted -5.
+    "helm.sh/hook-weight": "10"
+    # No hook-succeeded here, unlike the RBAC: keeping the completed job means `kubectl logs
+    # job/fmeflow-version-drain` still explains what the last upgrade did. A finished job
+    # carries no permissions, so leaving it behind costs nothing but a little tidiness.
+    "helm.sh/hook-delete-policy": before-hook-creation
+spec:
+  # No retry. A retry after a partial drain would re-scale things to zero having already
+  # decided once, and the failure the operator needs to see is the first one.
+  backoffLimit: 0
+  {{- if not (kindIs "invalid" .Values.deployment.upgrade.jobTtlSecondsAfterFinished) }}
+  # Helm leaves hook resources behind on uninstall, so let Kubernetes reap the finished job
+  # and its pod instead. See deployment.upgrade.jobTtlSecondsAfterFinished in values.yaml.
+  ttlSecondsAfterFinished: {{ .Values.deployment.upgrade.jobTtlSecondsAfterFinished }}
+  {{- end }}
+  activeDeadlineSeconds: {{ add .Values.deployment.upgrade.timeoutSeconds 300 }}
+  template:
+    metadata:
+      labels:
+        {{- include "fmeflow.common.labels" . | indent 8 }}
+    spec:
+      serviceAccountName: "fmeflow-version-drain"
+      automountServiceAccountToken: true
+      restartPolicy: Never
+      {{- if .Values.fmeflow.image.pullSecrets }}
+      imagePullSecrets:
+        {{- range .Values.fmeflow.image.pullSecrets }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
+      containers:
+        - name: version-drain
+          image: {{ include "fmeflow.upgrade.image" . }}
+          imagePullPolicy: {{ .Values.deployment.upgrade.image.pullPolicy }}
+          resources:
+{{ toYaml .Values.deployment.upgrade.resources | indent 12 }}
+          env:
+            - name: WANT_BUILD
+              value: {{ $tag | quote }}
+            # Everything but the engines, drained once the engines are gone. NOT the
+            # database: it runs postgresql.image.tag and is versioned independently of FME
+            # Flow, so it is not part of this version change at all. It also has to stay up,
+            # because the incoming Cores need it available to start against -- FME Flow's
+            # data is left in place across a minor upgrade, not rebuilt.
+            # Each runs as a StatefulSet of the same name.
+            - name: SERVER_COMPONENTS
+              value: "core queue websocket"
+            # Engine groups may pin their own image.tag, so they cannot be checked against
+            # the global tag. Each is compared with the build it is actually expected to run.
+            - name: ENGINE_GROUPS
+              value: {{ join " " $groups | quote }}
+            - name: ENGINE_WORKLOADS
+              value: {{ join " " $engineWorkloads | quote }}
+            - name: TIMEOUT_SECONDS
+              value: "{{ .Values.deployment.upgrade.timeoutSeconds }}"
+          command: ["/bin/sh", "-e", "-u", "-c"]
+          args:
+            - |
+              SA=/var/run/secrets/kubernetes.io/serviceaccount
+              API=https://kubernetes.default.svc
+              NS="$(cat "$SA/namespace")"
+
+              # See batched-upgrade-hook.yaml for why pretty=false is on every request.
+              api() {  # api <METHOD> <path> <extra query, may be empty> <body, may be empty>
+                  curl -sS --fail-with-body --cacert "$SA/ca.crt" \
+                      -H "Authorization: Bearer $(cat "$SA/token")" \
+                      -H "Content-Type: application/merge-patch+json" \
+                      -X "$1" "${API}$2?pretty=false${3:-}" ${4:+--data "$4"}
+              }
+
+              # Prints the HTTP status instead of failing, for calls where a non-200 is a
+              # legitimate answer rather than an error. Retries like api_get, and reports 000
+              # when the request never completed at all.
+              #
+              # This must NEVER return non-zero. Its result is read with a bare
+              # `code="$(api_status …)"`, so a failure would trip set -e before the case
+              # statement below could run -- killing the job with no message, and with the
+              # earlier workloads already scaled to zero. curl exits non-zero on a transport
+              # error (7: connection reset, 6: DNS, 35: TLS) even without --fail, so this is
+              # reachable on any API blip, not just a misconfiguration.
+              api_status() {
+                  _i=0
+                  while :; do
+                      if _c="$(curl -sS -o /dev/null -w '%{http_code}' --cacert "$SA/ca.crt" \
+                               -H "Authorization: Bearer $(cat "$SA/token")" \
+                               -H "Content-Type: application/merge-patch+json" \
+                               -X "$1" "${API}$2?pretty=false${3:-}" ${4:+--data "$4"} 2>/dev/null)"; then
+                          printf '%s' "$_c"; return 0
+                      fi
+                      _i=$(( _i + 1 ))
+                      if [ "$_i" -ge 5 ]; then printf '000'; return 0; fi
+                      sleep 3
+                  done
+              }
+
+              # GET with retries. A transient API error must not be mistaken for a valid
+              # answer (an error body contains no '"items":[]', so it would read as "pods
+              # still exist") and must not kill the release on the first blip either.
+              # Returns non-zero only once the error has persisted.
+              api_get() {  # api_get <path> <extra query>
+                  _i=0
+                  while :; do
+                      if _b="$(api GET "$1" "${2:-}" 2>/dev/null)"; then
+                          printf '%s' "$_b"; return 0
+                      fi
+                      _i=$(( _i + 1 ))
+                      [ "$_i" -ge 5 ] && return 1
+                      sleep 3
+                  done
+              }
+
+              empty_list() {  # 0 when the response carries no items
+                  case "$1" in
+                      *'"items":[]'*|*'"items": []'*) return 0 ;;
+                      *) return 1 ;;
+                  esac
+              }
+
+              # How far the drain has got: none, engines, or all. Each phase sets it before its
+              # first scale call, not after one succeeds: a request whose response was lost may
+              # still have taken effect.
+              DRAINED=none
+
+              # Every failure ends with this, so the operator is told the state actually left
+              # behind. The same pod lookup runs before anything is scaled and while waiting
+              # afterwards, and a fixed "nothing has been scaled down" in the second case told
+              # the operator the release was untouched in the middle of an outage.
+              state_note() {
+                  case "$DRAINED" in
+                      none)
+                          echo "NOTE: nothing has been scaled down yet; the release is untouched." ;;
+                      engines)
+                          echo "NOTE: engines have been scaled to zero. FME Flow is still up but runs"
+                          echo "      no jobs. Re-run the upgrade, or roll back, to bring them back." ;;
+                      *)
+                          echo "NOTE: workloads have been scaled to zero, so FME Flow is down. Re-run"
+                          echo "      the upgrade, or roll back, to bring it back up." ;;
+                  esac
+              }
+
+              api_lost() {  # api_lost <what failed>; never returns
+                  echo "FAIL: $1"
+                  state_note
+                  # Helm 3.19+ deletes this job's RBAC when it gives up on the upgrade, while
+                  # the job is still running (see the ServiceAccount above). Without saying so,
+                  # the 401s/403s that follow look like a broken Role.
+                  case "$(api_status GET "/api/v1/namespaces/${NS}/pods" "&limit=1")" in
+                      401|403)
+                          echo "NOTE: this job has no API permissions. If Helm has reported a timeout,"
+                          echo "      that is why: Helm 3.19+ removes them when it gives up on the"
+                          echo "      upgrade and leaves this job running." ;;
+                  esac
+                  exit 1
+              }
+
+              # Failed and Succeeded pods run nothing, but Kubernetes keeps them -- an evicted
+              # engine pod can sit there indefinitely -- and they keep their old build label.
+              # Counting them made every upgrade look like a version change and then waited
+              # forever for a pod that scaling to zero never removes.
+              LIVE="&fieldSelector=status.phase%21%3DFailed%2Cstatus.phase%21%3DSucceeded"
+
+              # Every selector is anchored on safe.k8s.fmeflow.component EXISTING. That is
+              # load-bearing: a Kubernetes "key!=value" selector also matches objects that
+              # lack the key entirely, so without the anchor this would match the job's own
+              # pod and report a version change on every upgrade.
+              pods_at_other_build() {  # <selector suffix>; sets $OTHER=1 when such pods exist
+                  if ! _p="$(api_get "/api/v1/namespaces/${NS}/pods" "&labelSelector=$1${LIVE}&limit=1")"; then
+                      api_lost "could not list pods ($1) after retries."
+                  fi
+                  # Explicit if/fi, not `empty_list … && OTHER=0`. A trailing AND-list makes
+                  # the function return the test's status, so it would return non-zero exactly
+                  # when stale pods DO exist, and set -e would kill the job on the caller's
+                  # bare invocation -- in precisely the version-change case this detects.
+                  if empty_list "$_p"; then OTHER=0; else OTHER=1; fi
+              }
+
+              echo "target build ${WANT_BUILD}"
+
+              # --- Is this actually a version change? ------------------------------------
+              changing=""
+              for c in $SERVER_COMPONENTS; do
+                  pods_at_other_build "safe.k8s.fmeflow.component%3D${c}%2Csafe.k8s.fmeflow.build%21%3D${WANT_BUILD}"
+                  if [ "$OTHER" -eq 1 ]; then changing="$changing $c"; fi
+              done
+              # Engines are compared per group against that group's own expected build.
+              for g in $ENGINE_GROUPS; do
+                  _name="${g%%=*}"; _want="${g#*=}"
+                  pods_at_other_build "safe.k8s.fmeflow.engine-group%3D${_name}%2Csafe.k8s.fmeflow.build%21%3D${_want}"
+                  if [ "$OTHER" -eq 1 ]; then changing="$changing engine-${_name}"; fi
+              done
+
+              if [ -z "$changing" ]; then
+                  echo "every component is already on its target build: chart-only change, nothing drained"
+                  exit 0
+              fi
+              echo "version change detected on:$changing"
+
+              # --- Find every engine Deployment, not just the incoming ones. --------------
+              # ENGINE_WORKLOADS comes from the incoming values, so it misses a group this same
+              # upgrade removes -- yet the wait below covers every engine pod, and that
+              # group's pods would hold it until it timed out. The running pods name every
+              # group that still has something to drain, and Deployments are named
+              # engine-<group> (engine-deployment.yaml), so this needs no permission beyond
+              # the pod list the job already has.
+              if ! _p="$(api_get "/api/v1/namespaces/${NS}/pods" "&labelSelector=safe.k8s.fmeflow.component%3Dengine${LIVE}")"; then
+                  api_lost "could not list engine pods after retries."
+              fi
+              for g in $(printf '%s' "$_p" | grep -o '"safe.k8s.fmeflow.engine-group":"[^"]*"' | cut -d'"' -f4 | sort -u); do
+                  case " $ENGINE_WORKLOADS " in
+                      *" deployments/engine-${g} "*) ;;
+                      *)
+                          ENGINE_WORKLOADS="$ENGINE_WORKLOADS deployments/engine-${g}"
+                          echo "  engine-${g} is running but not in the incoming values; draining it too" ;;
+                  esac
+              done
+
+              SCALED=""
+              scale_to_zero() {  # scale_to_zero <workload>...; records each one scaled in $SCALED
+                  for w in "$@"; do
+                      # /scale only: this job has no permission to touch images or pod specs.
+                      code="$(api_status PATCH "/apis/apps/v1/namespaces/${NS}/${w}/scale" "" '{"spec":{"replicas":0}}')"
+                      case "$code" in
+                          200|201)
+                              echo "  scaled ${w} to 0"
+                              SCALED="$SCALED $w" ;;
+                          404)
+                              # Not an error. The engine list comes from the INCOMING values, so
+                              # it legitimately names Deployments that do not exist yet (a newly
+                              # added group) or that the operator removed (the README's 3.0.0
+                              # remediation deletes them before upgrading). Failing here would
+                              # abort part-way through the drain, with no apply to restore what
+                              # was already scaled down.
+                              echo "  ${w} does not exist; nothing to scale" ;;
+                          000)
+                              api_lost "could not reach the API to scale ${w} (no response after retries)" ;;
+                          *)
+                              api_lost "scaling ${w} returned HTTP ${code}" ;;
+                      esac
+                  done
+              }
+
+              # Core and Queue stay up while the engines drain, so jobs keep queueing, and a KEDA
+              # ScaledObject on an engine Deployment (which the README invites) scales it
+              # straight back up from zero. Those engines would start on the OLD build, take
+              # queued jobs, and hold the drain until it timed out. Stop as soon as that is
+              # seen: in the engine phase Core is still up, so failing costs no outage. An HPA
+              # does not do this -- it stops acting on a target scaled to zero.
+              engines_stay_down() {
+                  for w in $SCALED; do
+                      case "$w" in deployments/*) ;; *) continue ;; esac
+                      if ! _s="$(api_get "/apis/apps/v1/namespaces/${NS}/${w}/scale")"; then
+                          api_lost "could not read the scale of ${w} after retries."
+                      fi
+                      # replicas is omitted when it is 0, so only a positive count is matched.
+                      case "$_s" in
+                          *'"spec":{"replicas":'[1-9]*)
+                              echo "FAIL: ${w} was scaled back up while its engines were draining."
+                              echo "      Something else manages its replica count, most likely a KEDA"
+                              echo "      ScaledObject. Pause it for the upgrade (for KEDA, annotate it"
+                              echo "      autoscaling.keda.sh/paused=true), re-run, then unpause it."
+                              # Not state_note's "engines have been scaled to zero": the
+                              # autoscaler has just scaled them back up.
+                              if [ "$DRAINED" = engines ]; then
+                                  echo "NOTE: Core is still up and nothing else was scaled down; the"
+                                  echo "      autoscaler is running the engines again."
+                              else
+                                  state_note
+                              fi
+                              exit 1 ;;
+                      esac
+                  done
+              }
+
+              deadline=$(( $(date +%s) + TIMEOUT_SECONDS ))
+              wait_gone() {  # wait_gone <components> [<check to run each round>]
+                  while :; do
+                      left=""
+                      for c in $1; do
+                          pods_at_other_build "safe.k8s.fmeflow.component%3D${c}"
+                          if [ "$OTHER" -eq 1 ]; then left="$left $c"; fi
+                      done
+                      # The check runs once more on the way out: an autoscaler acting after
+                      # the last round would otherwise go unseen, and its old-build engine
+                      # would start just as helm applies the new Core.
+                      if [ -z "$left" ]; then ${2:-:}; return 0; fi
+                      if [ "$(date +%s)" -ge "$deadline" ]; then
+                          echo "FAIL: timed out after ${TIMEOUT_SECONDS}s; still present:$left"
+                          state_note
+                          exit 1
+                      fi
+                      ${2:-:}
+                      echo "  waiting for:$left"
+                      sleep 5
+                  done
+              }
+
+              # --- Phase 1: the engines, while Core is still up to take their results. ----
+              DRAINED=engines
+              scale_to_zero $ENGINE_WORKLOADS
+              wait_gone engine engines_stay_down
+              echo "all engines are gone"
+
+              # --- Phase 2: everything else. -----------------------------------------------
+              # Engines are still watched: an autoscaler that only reacts now would otherwise
+              # put old-build engines back just as helm applies the new one.
+              DRAINED=all
+              for c in $SERVER_COMPONENTS; do scale_to_zero "statefulsets/${c}"; done
+              wait_gone "$SERVER_COMPONENTS engine" engines_stay_down
+              echo "all FME Flow pods are gone; helm will now apply ${WANT_BUILD}"
+{{- end }}

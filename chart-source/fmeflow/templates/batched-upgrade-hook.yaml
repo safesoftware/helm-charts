@@ -1,0 +1,284 @@
+{{- if include "fmeflow.upgrade.batched" . }}
+{{- /*
+  Replaces the Core and Queue pods as a single batch instead of letting Kubernetes roll them
+  one at a time, because FME Flow does not support two Core pods running different versions.
+
+  The StatefulSets are set to updateStrategy: OnDelete (see core-statefulset.yaml), so a
+  `helm upgrade` writes the new pod template and Kubernetes then deliberately does nothing.
+  This job is what actually moves the pods, and it does so by deleting every out-of-date pod
+  in one API call -- so all of the outgoing version is gone before any of the incoming
+  version starts.
+
+  The RBAC below is a plain chart resource rather than a hook: ordinary resources are applied
+  before post-* hooks run, so the ServiceAccount already exists by the time the job needs it,
+  including on the very first upgrade that introduces this feature.
+*/}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: "fmeflow-batched-upgrade"
+  labels:
+    {{- include "fmeflow.common.labels" . | indent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: "fmeflow-batched-upgrade"
+  labels:
+    {{- include "fmeflow.common.labels" . | indent 4 }}
+rules:
+  # Read .status.updateRevision -- the pod-template revision the pods have to reach -- and
+  # .status.readyReplicas to know when they got there.
+  - apiGroups: ["apps"]
+    resources: ["statefulsets"]
+    verbs: ["get"]
+  # `list` to ask whether any pod is still on an older revision, `deletecollection` to remove
+  # that whole set in a single request. Note deletecollection, not delete: one request is
+  # what makes the removal simultaneous.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list", "deletecollection"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: "fmeflow-batched-upgrade"
+  labels:
+    {{- include "fmeflow.common.labels" . | indent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: "fmeflow-batched-upgrade"
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: Role
+  name: "fmeflow-batched-upgrade"
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: "fmeflow-batched-upgrade"
+  labels:
+    {{- include "fmeflow.common.labels" . | indent 4 }}
+  annotations:
+    # post-upgrade is the moment the StatefulSets carry the new pod template but OnDelete has
+    # kept Kubernetes from touching a single pod, so the whole replacement is ours to
+    # sequence.
+    #
+    # post-rollback matters just as much: with OnDelete, `helm rollback` would otherwise
+    # rewrite the template and quietly leave every pod running the rolled-forward version.
+    #
+    # post-install does no deleting -- a fresh install has no out-of-date pods -- but it does
+    # wait for readiness. That restores what `--wait` means here, because Helm reports any
+    # non-RollingUpdate StatefulSet as ready immediately and so would return before the Cores
+    # were actually up.
+    "helm.sh/hook": post-install,post-upgrade,post-rollback
+    # Keep a failed job (and its log) for diagnosis; the next release replaces it.
+    "helm.sh/hook-delete-policy": before-hook-creation
+spec:
+  # One attempt plus one retry. The script is idempotent -- it re-derives what is out of date
+  # from live cluster state every run -- so a retry after a transient API error is safe, and
+  # cheaper than failing the release.
+  backoffLimit: 1
+  {{- if not (kindIs "invalid" .Values.deployment.upgrade.jobTtlSecondsAfterFinished) }}
+  # Helm leaves hook resources behind on uninstall, so let Kubernetes reap the finished job
+  # and its pod instead. See deployment.upgrade.jobTtlSecondsAfterFinished in values.yaml.
+  ttlSecondsAfterFinished: {{ .Values.deployment.upgrade.jobTtlSecondsAfterFinished }}
+  {{- end }}
+  # Hard ceiling so a wedged job cannot outlive the wait it was told to perform.
+  activeDeadlineSeconds: {{ add .Values.deployment.upgrade.timeoutSeconds 300 }}
+  template:
+    metadata:
+      labels:
+        {{- include "fmeflow.common.labels" . | indent 8 }}
+    spec:
+      serviceAccountName: "fmeflow-batched-upgrade"
+      # Overrides deployment.automountServiceAccountToken, which defaults to false: this pod
+      # exists only to call the Kubernetes API and cannot work without its token.
+      automountServiceAccountToken: true
+      restartPolicy: Never
+      {{- if .Values.fmeflow.image.pullSecrets }}
+      imagePullSecrets:
+        {{- range .Values.fmeflow.image.pullSecrets }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
+      containers:
+        - name: batched-upgrade
+          image: {{ include "fmeflow.upgrade.image" . }}
+          imagePullPolicy: {{ .Values.deployment.upgrade.image.pullPolicy }}
+          resources:
+{{ toYaml .Values.deployment.upgrade.resources | indent 12 }}
+          env:
+            - name: COMPONENTS
+              value: {{ include "fmeflow.upgrade.components" . | quote }}
+            - name: REPLICAS
+              value: "{{ .Values.deployment.numCores }}"
+            - name: TIMEOUT_SECONDS
+              value: "{{ .Values.deployment.upgrade.timeoutSeconds }}"
+          command: ["/bin/sh", "-e", "-u", "-c"]
+          args:
+            - |
+              SA=/var/run/secrets/kubernetes.io/serviceaccount
+              API=https://kubernetes.default.svc
+              NS="$(cat "$SA/namespace")"
+
+              # Percent-encoded label-selector operators: '=', '!=' and the ',' that ANDs
+              # terms together. Encoded by hand because this image has no jq and curl's
+              # --data-urlencode does not combine cleanly with -X DELETE. Everything
+              # substituted into a selector below is a component name or a StatefulSet
+              # revision hash -- [A-Za-z0-9-] only -- so nothing else needs escaping.
+              EQ=%3D
+              NE=%21%3D
+              AND=%2C
+
+              # Note pretty=false on every request. The API server pretty-prints its JSON
+              # when the User-Agent looks like curl or a browser, which inserts a space after
+              # every colon and quietly breaks naive '"key":"value"' matching. Asking for
+              # compact output makes the parsing below independent of that behaviour; the
+              # patterns tolerate optional whitespace regardless.
+              api() {  # api <METHOD> <path> <extra query, may be empty>
+                  curl -sS --fail-with-body --cacert "$SA/ca.crt" \
+                      -H "Authorization: Bearer $(cat "$SA/token")" \
+                      -X "$1" "${API}$2?pretty=false${3:-}"
+              }
+
+              # GET with retries. A transient API error must not abort the release on the
+              # first blip, and must not be silently treated as data either: an error body
+              # contains no '"items":[]', so an unchecked failure would read as "stale pods
+              # still exist" and spin here until the deadline.
+              api_get() {  # api_get <path> <extra query>
+                  _i=0
+                  while :; do
+                      if _b="$(api GET "$1" "${2:-}" 2>/dev/null)"; then
+                          printf '%s' "$_b"; return 0
+                      fi
+                      _i=$(( _i + 1 ))
+                      [ "$_i" -ge 5 ] && return 1
+                      sleep 3
+                  done
+              }
+
+              empty_list() {
+                  case "$1" in
+                      *'"items":[]'*|*'"items": []'*) return 0 ;;
+                      *) return 1 ;;
+                  esac
+              }
+
+              # One GET per poll. Reading generation, readyReplicas and updateRevision from
+              # three separate responses can interleave with the controller and produce a
+              # self-inconsistent picture of the same StatefulSet.
+              sts_body() { api_get "/apis/apps/v1/namespaces/${NS}/statefulsets/$1" ""; }
+
+              # Terminal `tr` rather than a second `grep -o` on purpose: grep exits 1 when
+              # the key is absent, and these run as bare assignments where set -e would then
+              # kill the job. readyReplicas is omitempty, so it IS absent on a fresh install.
+              # Callers default the empty result to 0.
+              num_field() {  # num_field <body> <key>; empty when the key is absent
+                  printf '%s' "$1" | grep -o "\"$2\": *[0-9][0-9]*" | tr -cd '0-9'
+              }
+              str_field() {  # str_field <body> <key>
+                  printf '%s' "$1" | grep -o "\"$2\": *\"[^\"]*\"" | cut -d'"' -f4
+              }
+
+              # Pods of component $1 whose controller-revision-hash is anything other than
+              # $2 -- i.e. still running the outgoing FME Flow version. Anchored on the
+              # component label EXISTING, because a Kubernetes "key!=value" selector also
+              # matches objects lacking the key, which would match this job's own pod.
+              stale_selector() {
+                  printf 'safe.k8s.fmeflow.component%s%s%scontroller-revision-hash%s%s' \
+                      "$EQ" "$1" "$AND" "$NE" "$2"
+              }
+
+              stale_pods() {  # <component> <revision>; sets STALE=1 when any remain
+                  if ! _p="$(api_get "/api/v1/namespaces/${NS}/pods" \
+                             "&labelSelector=$(stale_selector "$1" "$2")&limit=1")"; then
+                      echo "FAIL: could not list $1 pods after retries"
+                      exit 1
+                  fi
+                  # Explicit if/fi, not `empty_list … && STALE=0`. A trailing AND-list makes
+                  # the function return the test's status, so it would return non-zero exactly
+                  # when stale pods DO exist, and set -e would kill the job on the caller's
+                  # bare invocation.
+                  if empty_list "$_p"; then STALE=0; else STALE=1; fi
+              }
+
+              echo "namespace=$NS components='$COMPONENTS' replicas=$REPLICAS timeout=${TIMEOUT_SECONDS}s"
+              deadline=$(( $(date +%s) + TIMEOUT_SECONDS ))
+              replaced=""
+
+              # --- Take the outgoing version down all at once. ----------------------------
+              for c in $COMPONENTS; do
+                  if ! body="$(sts_body "$c")"; then
+                      echo "FAIL: could not read statefulset/$c after retries"; exit 1
+                  fi
+                  rev="$(str_field "$body" updateRevision)"
+                  if [ -z "$rev" ]; then
+                      echo "FAIL: statefulset/$c reported no .status.updateRevision"; exit 1
+                  fi
+
+                  stale_pods "$c" "$rev"
+                  if [ "$STALE" -eq 0 ]; then
+                      echo "$c: already at $rev, nothing to replace"
+                      continue
+                  fi
+
+                  echo "$c: deleting every pod not at $rev, in one request"
+                  # A delete, not an eviction. core-pdb's minAvailable: 1 constrains
+                  # evictions only, and would block precisely the simultaneous removal this
+                  # job exists to perform -- so this must not be turned into a drain.
+                  if ! out="$(api DELETE "/api/v1/namespaces/${NS}/pods" \
+                              "&labelSelector=$(stale_selector "$c" "$rev")" 2>&1)"; then
+                      echo "FAIL: could not delete $c pods: $out"
+                      exit 1
+                  fi
+                  replaced="$replaced $c"
+              done
+
+              # --- Wait for the incoming version to come back. ----------------------------
+              # podManagementPolicy stays OrderedReady -- it is an immutable field, so the
+              # chart cannot change it on an existing release anyway -- which means the
+              # controller recreates pods one at a time in ordinal order rather than all at
+              # once. That is harmless: every replacement is the same version. It was only the
+              # outgoing pods that had to leave together.
+              for c in $COMPONENTS; do
+                  while :; do
+                      if ! body="$(sts_body "$c")"; then
+                          echo "FAIL: could not read statefulset/$c after retries"; exit 1
+                      fi
+                      gen="$(num_field "$body" generation)"
+                      obs="$(num_field "$body" observedGeneration)"
+                      rev="$(str_field "$body" updateRevision)"
+                      ready="$(num_field "$body" readyReplicas)"
+                      stale_pods "$c" "$rev"
+
+                      # observedGeneration gates readyReplicas. Until the controller has
+                      # processed the current spec its status still describes the pods we just
+                      # deleted, so an ungated readyReplicas can read as "all ready" in the
+                      # window between the old pods leaving the API and the status being
+                      # rewritten -- finishing the wait before a single replacement starts.
+                      if [ "${obs:-0}" -ge "${gen:-0}" ] \
+                         && [ "${ready:-0}" -eq "$REPLICAS" ] \
+                         && [ "$STALE" -eq 0 ]; then
+                          echo "$c: ${ready:-0}/$REPLICAS ready at $rev"
+                          break
+                      fi
+                      if [ "$(date +%s)" -ge "$deadline" ]; then
+                          echo "FAIL: timed out after ${TIMEOUT_SECONDS}s waiting for $c (${ready:-0}/$REPLICAS ready at $rev)"
+                          exit 1
+                      fi
+                      echo "$c: ${ready:-0}/$REPLICAS ready at $rev, waiting..."
+                      sleep 10
+                  done
+              done
+
+              # An install, or an upgrade that did not touch these pod templates, legitimately
+              # replaces nothing -- say so rather than claiming a batch swap that never
+              # happened.
+              if [ -n "$replaced" ]; then
+                  echo "done: replaced$replaced as a batch, no versions mixed"
+              else
+                  echo "done: nothing was out of date; all pods already at the current revision"
+              fi
+{{- end }}

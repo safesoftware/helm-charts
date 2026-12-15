@@ -5,7 +5,7 @@ metadata:
   labels:
     safe.k8s.fmeflow.component: engine
     safe.k8s.fmeflow.engine-group: "{{ .name }}"
-    {{- include "fmeflow.common.labels" $ | indent 4 }}
+    {{- include "fmeflow.common.labels" (dict "ctx" $ "build" (include "fmeflow.engine.tag" (dict "ctx" $ "group" .))) | indent 4 }}
   name: "engine-{{ .name }}"
   {{- with $.Values.annotations.engine.deployment }}
   annotations:
@@ -13,6 +13,12 @@ metadata:
   {{- end }}
 spec:
   replicas: {{ .engines }}
+  # Recreate by default: FME Flow does not support two engine builds running at once, and
+  # Kubernetes' default RollingUpdate would surge a new-build engine alongside the old ones.
+  # Unlike spec.selector this field is mutable, so changing it does not break helm upgrade on
+  # an existing release. See deployment.upgrade.engineStrategy in values.yaml for the cost.
+  strategy:
+    type: {{ include "fmeflow.upgrade.engineStrategy" $ }}
   selector:
     matchLabels:
       safe.k8s.fmeflow.component: engine
@@ -22,7 +28,7 @@ spec:
       labels:
         safe.k8s.fmeflow.component: engine
         safe.k8s.fmeflow.engine-group: "{{ .name }}"
-        {{- include "fmeflow.common.labels" $ | indent 8 }}
+        {{- include "fmeflow.common.labels" (dict "ctx" $ "build" (include "fmeflow.engine.tag" (dict "ctx" $ "group" .))) | indent 8 }}
         {{- with .labels }}
 {{ toYaml . | indent 8 }}
         {{- end }}

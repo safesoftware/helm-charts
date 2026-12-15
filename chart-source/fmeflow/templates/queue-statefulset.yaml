@@ -11,6 +11,22 @@ metadata:
   {{- end }}
 spec:
   replicas: {{ .Values.deployment.numCores }}
+  {{- if include "fmeflow.upgrade.batched" . }}
+  # OnDelete stops Kubernetes from touching these pods on upgrade, handing the replacement
+  # to the post-upgrade hook so every out-of-date pod can go down together. FME Flow does not
+  # support two queue pods running different versions, which is what the default
+  # RollingUpdate produces above one replica. See deployment.upgrade in values.yaml.
+  #
+  # podManagementPolicy is deliberately left alone: it is an immutable StatefulSet field, so
+  # setting it would break helm upgrade on every existing release, and its OrderedReady
+  # default is what we want anyway -- after the batch delete the replacements come back one
+  # at a time in ordinal order, so queue-0 is ready before queue-1 starts.
+  #
+  # rollingUpdate: null is load-bearing; see core-statefulset.yaml.
+  updateStrategy:
+    type: OnDelete
+    rollingUpdate: null
+  {{- end }}
   selector:
     matchLabels:
       safe.k8s.fmeflow.component: queue

@@ -161,6 +161,50 @@ deployment:
     issuerName:
     issuerType: cluster
   numCores: 1
+
+  # When batched is true the Core and Queue StatefulSets use updateStrategy: OnDelete,
+  # which makes Kubernetes leave their pods alone on upgrade, and a Helm hook then deletes
+  # every out-of-date pod in one request. No old-version pod outlives a new one.
+  #
+  # Inert when numCores is 1, where a single replica is always torn down before its
+  # replacement starts and versions therefore never overlap. Set batched to false to fall
+  # back to Kubernetes' default rolling update.
+  upgrade:
+    batched: true
+    # How long the hook waits for the replaced pods to become ready before failing the
+    # release.
+    timeoutSeconds: 1800
+    # The hook talks to the Kubernetes REST API directly rather than shelling out to
+    # kubectl, so it needs nothing but a shell and curl.
+    image:
+      registry: docker.io
+      repository: curlimages/curl
+      tag: 8.20.0
+      pullPolicy: IfNotPresent
+    resources:
+      requests:
+        memory: 32Mi
+        cpu: 50m
+
+    # Deployment strategy for the engine Deployments. Recreate takes every engine down before
+    # starting any replacement
+    engineStrategy: Recreate
+
+    # Seconds after an upgrade hook job finishes before Kubernetes deletes it and its pod.
+    # Helm does not remove hook resources on `helm uninstall` (they are not part of the
+    # release manifest), so without this the completed jobs sit in the namespace forever. The
+    # default keeps their logs for a day, which is long enough to diagnose a failed upgrade,
+    # and then cleans up. Unlike a Helm hook-delete-policy this also tidies up jobs that
+    # FAILED, and it applies whether or not the release is ever uninstalled.
+    #
+    # Set to null to keep the jobs indefinitely. Note that 0 is not "disabled": it tells
+    # Kubernetes to delete the job the moment it finishes, losing the log.
+    jobTtlSecondsAfterFinished: 86400
+
+    # Take every FME Flow component down before a version change, engines first and then
+    # Core, Queue and Websocket, so that no component ever runs against another component
+    # on a different build.
+    drainOnVersionChange: true
   startAsRoot: false
   useHostnameIngress: true
   deployPostgresql: true
@@ -290,6 +334,6 @@ storage:
 
 postgresql:
   image:
-    tag: postgres:17.10-bookworm
+    tag: postgres:17.11-bookworm
   livenessProbe:
     initialDelaySeconds: 300

@@ -33,13 +33,27 @@ cert-manager.io/issuer: {{ .Values.deployment.certManager.issuerName | quote }}
 {{- if .Values.deployment.disableTLS }}http{{- else }}https{{- end }}
 {{- end }}
 
-{{/* Common labels */}}
+{{/*
+Common labels.
+
+Usually called with the root context. It also accepts (dict "ctx" $ "build" "<tag>") so a
+component that does not run the chart-wide image tag can label its pods with the build it
+actually runs. Engine groups may pin their own image.tag, and a build label that names a
+different image than the container uses is worse than no label: the upgrade hooks read it to
+decide what is out of date.
+*/}}
 {{- define "fmeflow.common.labels" }}
-app: {{ template "fmeflow.name" . }}
-chart: {{ template "fmeflow.chart" . }}
-heritage: {{ .Release.Service }}
-release: {{ .Release.Name }}
-safe.k8s.fmeflow.build: {{ .Values.fmeflow.image.tag | quote }}
+{{- $ctx := . -}}
+{{- $build := "" -}}
+{{- if hasKey . "ctx" -}}
+{{- $ctx = .ctx -}}
+{{- $build = .build -}}
+{{- end }}
+app: {{ template "fmeflow.name" $ctx }}
+chart: {{ template "fmeflow.chart" $ctx }}
+heritage: {{ $ctx.Release.Service }}
+release: {{ $ctx.Release.Name }}
+safe.k8s.fmeflow.build: {{ $build | default $ctx.Values.fmeflow.image.tag | quote }}
 {{- end }}
 
 {{/* Data volume ClaimName name */}}
@@ -254,5 +268,59 @@ pathType: {{ .Values.deployment.ingress.general.pathType | default "Prefix" }}
 policy/v1
 {{- else -}}
 policy/v1beta1
+{{- end -}}
+{{- end -}}
+
+{{/*
+Whether Core and Queue pods are replaced as one batch on upgrade instead of by Kubernetes'
+default one-at-a-time rolling update, which would briefly run two FME Flow versions side by
+side. Only meaningful above one replica -- a single replica is always torn down before its
+replacement starts -- so this is gated on numCores the same way core-pdb.yaml is.
+Returns a non-empty string (truthy to `if`) when it applies.
+*/}}
+{{- define "fmeflow.upgrade.batched" -}}
+{{- if and .Values.deployment.upgrade.batched (gt (int .Values.deployment.numCores) 1) -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/*
+The StatefulSets whose pods must be replaced together. Both carry the FME Flow build tag and
+both are sized by numCores.
+*/}}
+{{- define "fmeflow.upgrade.components" -}}
+core queue
+{{- end -}}
+
+{{/* Image for the batched-upgrade hook job */}}
+{{- define "fmeflow.upgrade.image" -}}
+{{- $i := .Values.deployment.upgrade.image -}}
+{{- printf "%s/%s:%s" $i.registry $i.repository $i.tag -}}
+{{- end -}}
+
+{{/*
+Deployment strategy for the engine Deployments. Validated here so a typo fails at render time
+with a readable message instead of an opaque API rejection halfway through an upgrade.
+*/}}
+{{- define "fmeflow.upgrade.engineStrategy" -}}
+{{- $s := .Values.deployment.upgrade.engineStrategy | default "Recreate" -}}
+{{- if not (has $s (list "Recreate" "RollingUpdate")) -}}
+{{- fail (printf "deployment.upgrade.engineStrategy must be Recreate or RollingUpdate, got %s" $s) -}}
+{{- end -}}
+{{- $s -}}
+{{- end -}}
+
+{{/*
+The image tag an engine group actually runs: its own override when set, otherwise the
+chart-wide tag.
+Usage: {{ include "fmeflow.engine.tag" (dict "ctx" $ "group" .) }}
+*/}}
+{{- define "fmeflow.engine.tag" -}}
+{{- $ctx := .ctx -}}
+{{- $g := .group -}}
+{{- if $g.image -}}
+{{- if $g.image.tag -}}{{ $g.image.tag }}{{- else -}}{{ include "fmeflow.image.tag" $ctx | trim }}{{- end -}}
+{{- else -}}
+{{ include "fmeflow.image.tag" $ctx | trim }}
 {{- end -}}
 {{- end -}}
