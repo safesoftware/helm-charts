@@ -96,7 +96,13 @@ spec:
             - mountPath: {{ dir $.Values.fmeflow.engines.podDeletionCost.markerFilePath }}
               name: pod-deletion-cost-state
             {{- end }}
+            # Writable home for an arbitrary (OpenShift) UID: the image's home directory
+            # belongs to 1363:1363 with mode 0750, but FME writes .fme/.Safe Software to $HOME.
+            - mountPath: /home/fmeflow
+              name: engine-home
           env:
+            - name: HOME
+              value: /home/fmeflow
             {{- if $.Values.fmeflow.engines.podDeletionCost.enabled }}
             - name: POD_DELETION_COST_WATCHER_ENABLED
               value: "true"
@@ -358,6 +364,8 @@ spec:
         - name: pod-deletion-cost-sidecar-tmp
           emptyDir: {}
         {{- end }}
+        - name: engine-home
+          emptyDir: {}
       affinity:
         {{- include "fmeflow.deployment.dataVolumeAffinity" $ | indent 8 }}
       {{- if .affinity }}
